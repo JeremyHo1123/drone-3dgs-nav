@@ -41,9 +41,9 @@ Both come from the same lab (Mac Schwager's Multi-Robot Systems Lab at Stanford)
 
 **CUDA 11.8 supports at most sm_90 (Hopper) and does not recognize sm_120 at all.** Running `conda env create -f environment_x86.yml` directly produces an environment that installs but does not run; the typical symptom is the runtime error `no kernel image is available for execution on the device`.
 
-We must build our own environment: CUDA 12.8+, PyTorch 2.7+ (cu128), gsplat compiled from source. Details in `README.md` section 1 "Environment setup".
+We must build our own environment: CUDA 12.8+, PyTorch 2.7+ (cu128), gsplat compiled from source. Details in `README.en.md` section 1 "Environment setup".
 
-**This has not been tested on the target machine**; it is derived from Blackwell's architecture requirements. `README.md` section 3 "Verify the environment" provides verification commands; confirm each step passes before moving on.
+**This has not been tested on the target machine**; it is derived from Blackwell's architecture requirements. `README.en.md` section 3 "Verify the environment" provides verification commands; confirm each step passes before moving on.
 
 ## Staged goals and acceptance criteria
 
@@ -79,7 +79,7 @@ grad_nav hard-codes the original authors' hardware and scenes in several places;
 6. **The camera looks in the mirror image of the body yaw**: the environments negate y and z of the position before the renderer but not the quaternion, so with body yaw psi the camera looks at -psi. Harmless while yaw stays near 0; any task that turns must convert the quaternion too
 7. The thrust penalty in each environment's `calculateReward` is hard-coded around `0.42` (carl's hover command; this airframe is about 0.24), and the same block adds a `torch.sum` over the whole batch to every environment
 
-`configs/grad_nav/grad_nav_simulator_v4.patch` makes all of these changes for this project's drone and scenes; it is the simulator the published orbit policy (`orbit_policy/`) was trained in. The training-side changes are not published.
+`configs/grad_nav/grad_nav_simulator_v4.patch` makes all of these changes for this project's drone and scenes; it is the simulator the published orbit policy (`orbit_policy/`) was trained in. The training-side changes (`algorithms/gradnav_vla_moe.py` and the training configs in `examples/cfg/`) are in `configs/grad_nav/grad_nav_training_v4.patch`, applied on top of the simulator patch. The onboard flight program is in `deploy/` (documentation in Traditional Chinese; the top-level `README.md` is the Chinese overview).
 
 ## Managing expectations
 
@@ -93,7 +93,7 @@ The following are **inherent limitations** of this approach, not implementation 
 
 ## References
 
-Links to the three papers are in the "References" section of `README.md`; the code download commands are in section 2 "Upstream repositories", and running them puts the code in `repos/`. Reading priority:
+Links to the three papers are in the "References" section of `README.en.md`; the code download commands are in section 2 "Upstream repositories", and running them puts the code in `repos/`. Reading priority:
 
 1. **SousVide** (arXiv 2412.16346): source of the mapping method; section III-A is FiGS
 2. **GRaD-Nav++** (arXiv 2506.14009, RA-L): the training method

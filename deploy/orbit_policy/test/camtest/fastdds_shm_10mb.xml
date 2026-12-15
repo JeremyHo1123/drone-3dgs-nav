@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+  fastdds_shm_10mb.xml — 2026-10-06 相機影像中斷排查（測試 C）
+  Fast DDS 共享記憶體區塊從預設 512 KB 加大到 10 MB（一張 640×360 rgb8 影像 = 691,200 bytes，比預設區塊還大）。
+  用法：FASTRTPS_DEFAULT_PROFILES_FILE=<本檔> 且 ROS_LOCALHOST_ONLY 不能是 1
+       （Humble 的 rmw_fastrtps 在 ROS_LOCALHOST_ONLY=1 時會自己換掉傳輸設定）
+-->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+    <transport_descriptors>
+        <transport_descriptor>
+            <transport_id>shm_10mb</transport_id>
+            <type>SHM</type>
+            <segment_size>10485760</segment_size>
+        </transport_descriptor>
+        <transport_descriptor>
+            <transport_id>udp_v4</transport_id>
+            <type>UDPv4</type>
+        </transport_descriptor>
+    </transport_descriptors>
+    <participant profile_name="camtest_shm_10mb" is_default_profile="true">
+        <rtps>
+            <userTransports>
+                <transport_id>shm_10mb</transport_id>
+                <transport_id>udp_v4</transport_id>
+            </userTransports>
+            <useBuiltinTransports>false</useBuiltinTransports>
+        </rtps>
+    </participant>
+</profiles>

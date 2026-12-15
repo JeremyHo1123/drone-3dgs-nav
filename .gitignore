@@ -8,16 +8,29 @@
 # ── then allow back what belongs here ──
 !/.gitignore
 !/README.md
+!/README.en.md
 !/CLAUDE.md
 !/tools/
 !/notes/
 !/configs/
 !/scenes/
 !/orbit_policy/
+!/deploy/
 
 # ── policy weights live in the orbit-policy-v4 release, not in git ──
 orbit_policy/bundle*/
 *.pt
+
+# ── deploy/：機上程式進 git；部署包、Jetson 上的 Python 環境、下載檔、執行紀錄都不進 ──
+deploy/**/bundle*/
+deploy/**/env/
+deploy/**/.downloads/
+deploy/**/logs/
+deploy/**/mission_logs/
+deploy/**/*.log
+deploy/ros2_ws/build/
+deploy/ros2_ws/install/
+deploy/ros2_ws/log/
 
 # ── a scene's workspace/ is a local copy laid out for loading (see each scene's README) ──
 scenes/**/workspace/

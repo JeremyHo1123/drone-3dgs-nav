@@ -1,0 +1,50 @@
+diff --git a/hloc/reconstruction.py b/hloc/reconstruction.py
+index ea1e7fc..394a125 100644
+--- a/hloc/reconstruction.py
++++ b/hloc/reconstruction.py
+@@ -84,23 +84,34 @@ def run_reconstruction(
+         return None
+     logger.info(f"Reconstructed {len(reconstructions)} model(s).")
+ 
+-    largest_index = None
+-    largest_num_images = 0
+-    for index, rec in reconstructions.items():
+-        num_images = rec.num_reg_images()
+-        if num_images > largest_num_images:
+-            largest_index = index
+-            largest_num_images = num_images
+-    assert largest_index is not None
++    # PATCH(drone-3dgs-nav): 上游拿 reconstructions 的字典 key 當磁碟資料夾名
++    # （models_path / str(largest_index)），但 pycolmap 0.6.1 回傳的 key 與它實際
++    # 寫到磁碟的資料夾編號對不起來，會搬到錯的（小）模型。這是無聲失敗——
++    # 不報錯，只是 transforms.json 最後只剩少數 frame。
++    # 改為直接掃描磁碟上的模型目錄，用 num_reg_images() 取最大者。
++    # 見 notes/05-06-capture-and-gsplat.md 第 3 節。
++    model_dirs = [d for d in sorted(models_path.iterdir())
++                  if d.is_dir() and (d / "images.bin").exists()]
++    if not model_dirs:
++        logger.error("No reconstruction model directory found on disk!")
++        return None
++    largest_dir, largest_rec, largest_num_images = None, None, -1
++    for d in model_dirs:
++        rec = pycolmap.Reconstruction(str(d))
++        n = rec.num_reg_images()
++        logger.info(f"  models/{d.name}: {n} registered images")
++        if n > largest_num_images:
++            largest_dir, largest_rec, largest_num_images = d, rec, n
++    assert largest_dir is not None
+     logger.info(
+-        f"Largest model is #{largest_index} " f"with {largest_num_images} images."
++        f"Largest model is {largest_dir.name} with {largest_num_images} images."
+     )
+ 
+     for filename in ["images.bin", "cameras.bin", "points3D.bin"]:
+         if (sfm_dir / filename).exists():
+             (sfm_dir / filename).unlink()
+-        shutil.move(str(models_path / str(largest_index) / filename), str(sfm_dir))
+-    return reconstructions[largest_index]
++        shutil.move(str(largest_dir / filename), str(sfm_dir))
++    return largest_rec
+ 
+ 
+ def main(

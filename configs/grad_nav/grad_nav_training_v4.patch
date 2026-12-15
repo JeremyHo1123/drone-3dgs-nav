@@ -1,0 +1,751 @@
+diff --git a/algorithms/gradnav_vla_moe.py b/algorithms/gradnav_vla_moe.py
+index 7185d65..6cbab1c 100644
+--- a/algorithms/gradnav_vla_moe.py
++++ b/algorithms/gradnav_vla_moe.py
+@@ -42,6 +42,18 @@ class BatchLowPassFilter:
+     def __init__(self, alpha=0.1, batch_size=1):
+         self.alpha = alpha
+         self.last_values = None  # Initialize to None; will be set to the first batch
++        self.restart = None      # 本專案新增（2026-10-29，v4）：(mask, start)，見 restart_envs
++
++    def restart_envs(self, env_ids, start=None):
++        """本專案新增（2026-10-29，v4）：這幾個環境在下一次 filter 時重新開始，和機上 orbit_runtime.py 的 reset() 一樣。
++        start=None：第一步直接用原值（機上 lpf = None）；給數值：從這個值開始濾（暖開頭）。沒呼叫過 = 原行為。"""
++        if self.last_values is None or len(env_ids) == 0:
++            return
++        mask = torch.zeros(self.last_values.shape[0], dtype=torch.bool, device=self.last_values.device)
++        if self.restart is not None:
++            mask = mask | self.restart[0]
++        mask[env_ids] = True
++        self.restart = (mask, start)
+ 
+     def filter(self, new_values):
+         if self.last_values is None:
+@@ -49,7 +61,13 @@ class BatchLowPassFilter:
+             self.last_values = new_values.clone().detach()
+         else:
+             # Apply the EMA formula to the batch
+-            self.last_values = self.alpha * new_values + (1 - self.alpha) * self.last_values.clone().detach()
++            out = self.alpha * new_values + (1 - self.alpha) * self.last_values.clone().detach()
++            if self.restart is not None:
++                mask, start = self.restart
++                fresh = new_values if start is None else self.alpha * new_values + (1 - self.alpha) * start
++                out = torch.where(mask, fresh, out)
++                self.restart = None
++            self.last_values = out
+         return self.last_values
+ 
+ class GradNav:
+@@ -107,6 +125,10 @@ class GradNav:
+         self.init_critic_lr = self.critic_lr
+         self.init_vae_lr = self.vae_lr
+         self.aux_loss_weight = float(cfg['params']['config'].get('aux_loss_weight', 1.0))
++        # 本專案新增（2026-10-20）：前 N 輪只訓練 critic 與 VAE、actor 不更新（照常 rollout）。從 checkpoint 接著訓練時用：
++        # 存檔沒有 critic 的觀測正規化（privilege_obs_rms），載入後從「平均 0、變異數 1」重新累計，
++        # 載入的 critic 一開始拿到縮放不同的輸入、估值不可信；模擬器也換了（真機延遲）。0 = 原本的行為。
++        self.critic_warmup_epochs = int(cfg['params']['config'].get('critic_warmup_epochs', 0))
+         # domain_randomization
+         self.domain_randomization = cfg['params']['config'].get('domain_randomization', False)
+         if self.domain_randomization:
+@@ -155,6 +177,17 @@ class GradNav:
+             self.train_p_filter = BatchLowPassFilter(alpha=self.train_LPF_val, batch_size=self.num_envs)
+             self.train_y_filter = BatchLowPassFilter(alpha=self.train_LPF_val, batch_size=self.num_envs)
+             self.train_thrust_filter = BatchLowPassFilter(alpha=self.train_LPF_val, batch_size=self.num_envs)
++        # 本專案新增（2026-10-29，v4）：環境的 ORBIT_START_MODE 是 deploy / deploy_warm 時，回合重設的架 LPF 也重新開始
++        # （envs/drone_vla_orbit.py 檔頭）。deploy：第一步用原值（機上 lpf = None）；deploy_warm：從懸停動作開始。
++        # 其他環境、upstream：None = 原行為（回合之間不清）。
++        start_mode = getattr(self.env, 'start_mode', 'upstream')
++        self.lpf_restart = None
++        if self.train_LPF and start_mode != 'upstream':
++            if start_mode == 'deploy':
++                self.lpf_restart = [None, None, None, None]
++            else:
++                f0 = float(self.env.start_cmd_deploy[3])
++                self.lpf_restart = [0.0, 0.0, 0.0, f0 / 0.25 - 1.0]      # 混合後推力 = f0 的動作（envs step 的換算）
+ 
+         self.eval_LPF = cfg['params']['config']['player'].get('LPF_eval', False)
+         self.eval_LPF_val = cfg['params']['config']['player'].get('LPF_val', 0.5)
+@@ -238,7 +271,18 @@ class GradNav:
+             ckpt_dir = os.path.dirname(ckpt_path)
+             self.load(cfg['params']['general']['checkpoint'])
+             print_info(f'actor critic networks recovered from {ckpt_path}')
+-        
++            if cfg['params']['general']['train']:
++                # 本專案修正（2026-10-20）：load() 是把 self.actor／critic／target_critic／vae 換成存檔裡的另一組物件，
++                # 上面建立的三個 optimizer 還指著被丟掉的隨機初始網路 → 從 checkpoint 接著訓練時權重完全不會更新，
++                # 也不會報錯。這裡用載入的網路重建（optimizer 狀態本來就不在存檔裡，等於重新開始），
++                # init_policy.pt 也改存載入後的網路（= 真正的起點）。不給 --checkpoint 時不經過這裡，行為不變。
++                self.all_params = list(self.actor.parameters()) + list(self.critic.parameters())
++                self.actor_optimizer = torch.optim.AdamW(self.actor.parameters(), betas = cfg['params']['config']['betas'], lr = self.actor_lr, weight_decay=5e-3)
++                self.critic_optimizer = torch.optim.AdamW(self.critic.parameters(), betas = cfg['params']['config']['betas'], lr = self.critic_lr, weight_decay=5e-3)
++                self.vae_optimizer = torch.optim.AdamW(self.vae.parameters(), betas = cfg['params']['config']['betas'], lr = self.vae_lr, weight_decay=1e-2)
++                self.save('init_policy')
++                print_info('optimizers rebuilt on the loaded networks (fine-tuning from checkpoint)')
++
+         # for kl divergence computing
+         self.old_mus = torch.zeros((self.steps_num, self.num_envs, self.num_actions), dtype = torch.float32, device = self.device)
+         self.old_sigmas = torch.zeros((self.steps_num, self.num_envs, self.num_actions), dtype = torch.float32, device = self.device)
+@@ -427,8 +471,13 @@ class GradNav:
+             self.episode_length += 1
+         
+             done_env_ids = done.nonzero(as_tuple = False).squeeze(-1)
++            if self.lpf_restart is not None and len(done_env_ids) > 0:
++                # 本專案新增（2026-10-29，v4）：回合重設的架 LPF 重新開始（= 機上 reset()）
++                for flt, v in zip((self.train_r_filter, self.train_p_filter, self.train_y_filter, self.train_thrust_filter),
++                                  self.lpf_restart):
++                    flt.restart_envs(done_env_ids, v)
+ 
+-            next_values[i + 1] = self.target_critic(privilege_obs, vlm_feature).squeeze(-1) 
++            next_values[i + 1] = self.target_critic(privilege_obs, vlm_feature).squeeze(-1)
+ 
+             for id in done_env_ids:
+                 if torch.isnan(extra_info['obs_before_reset'][id]).sum() > 0 \
+@@ -876,7 +925,12 @@ class GradNav:
+ 
+             # train actor
+             self.time_report.start_timer("actor training")
+-            self.actor_optimizer.step(actor_closure).detach().item()
++            if epoch < self.critic_warmup_epochs:
++                # critic 暖身（見 __init__ 的 critic_warmup_epochs）：照常 rollout、算梯度、訓練 VAE，但 actor 不更新
++                actor_closure()
++                print_info(f'critic warm-up epoch {epoch + 1}/{self.critic_warmup_epochs}: actor not updated')
++            else:
++                self.actor_optimizer.step(actor_closure).detach().item()
+             self.time_report.end_timer("actor training")
+ 
+             # train critic
+@@ -937,6 +991,15 @@ class GradNav:
+ 
+             print('iter {}: ep loss {:.2f}, ep discounted loss {:.2f}, vae loss {:.2f}, moe aux loss {:.2f}, ep len {:.1f}, fps total {:.2f}, value loss {:.2f}, grad norm before clip {:.2f}, grad norm after clip {:.2f}'.format(\
+                     self.iter_count, mean_policy_loss, mean_policy_discounted_loss, self.vae_loss, self.moe_aux_loss, mean_episode_length, self.steps_num * self.num_envs / (time_end_epoch - time_start_epoch), self.value_loss, self.grad_norm_before_clip, self.grad_norm_after_clip))
++            # 本專案新增（2026-09-26）：環境有提供逐項獎勵（envs/drone_vla_orbit.py）就每輪印出並記進 wandb，
++            # 數值是這一輪 32 步 × 全部環境的每步平均（tools/plot_training_curve.py 會畫這一行）
++            reward_term_log = {}
++            if hasattr(self.env, 'pop_reward_term_means'):
++                term_means = self.env.pop_reward_term_means()
++                if term_means:
++                    print('reward terms iter {}: '.format(self.iter_count) +
++                          ', '.join('{} {:.4f}'.format(k, v) for k, v in term_means.items()))
++                    reward_term_log = {'reward/' + k: v for k, v in term_means.items()}
+ 
+             # self.writer.flush()
+         
+@@ -961,7 +1024,10 @@ class GradNav:
+                        "episode_length": mean_episode_length,
+                        "max_grad":self.max_grad,
+                        "mean_grad": self.mean_grad,
+-                       "learning rate": actor_lr
++                       "learning rate": actor_lr,
++                       # 本專案新增（2026-09-26）："actor loss" 其實是回合總獎勵取負號，另記一個正的方便看
++                       "episode_reward": -mean_policy_loss,
++                       **reward_term_log,
+                        })
+ 
+         self.time_report.end_timer("algorithm")
+@@ -1006,7 +1072,10 @@ class GradNav:
+ 
+     def load(self, path):
+         print(path)
+-        checkpoint = torch.load(path)
++        # 本專案修正（2026-10-20）：存檔是整個網路物件（不是 state_dict）。PyTorch 2.6 起 torch.load 預設
++        # weights_only=True，讀這種檔會 UnpicklingError（pro 6000 torch 2.11 實測），--checkpoint、--play 都跑不起來。
++        # 檔案是自己訓練產生的，明寫 weights_only=False。
++        checkpoint = torch.load(path, weights_only=False)
+         self.actor = checkpoint[0].to(self.device)
+         self.critic = checkpoint[1].to(self.device)
+         self.target_critic = checkpoint[2].to(self.device)
+diff --git a/examples/cfg/gradnav/drone_long_traj_scene04.yaml b/examples/cfg/gradnav/drone_long_traj_scene04.yaml
+new file mode 100644
+index 0000000..2a674c4
+--- /dev/null
++++ b/examples/cfg/gradnav/drone_long_traj_scene04.yaml
+@@ -0,0 +1,65 @@
++# scene04（本專案場景）用的設定，複製自 examples/cfg/gradnav/drone_long_traj.yaml。
++# 差異只有下面標了「scene04」的幾行，其餘完全沿用原作。
++params:  
++  diff_env:
++    name: DroneLongTrajEnv
++    stochastic_env: True
++    episode_length: 700          # scene04: 路線 27 m，600 步（30 s）偏緊，放到 700
++    MM_caching_frequency: 16
++
++  network:
++    actor: ActorStochasticMLP # [ActorStochasticMLP, ActorDeterministicMLP]
++    actor_mlp:
++      units: [512, 256, 128]
++      activation: elu
++
++    critic: CriticMLP
++    critic_mlp:
++      units: [512, 256, 128]
++      activation: elu
++
++  vae:
++    kl_weight: 1.0
++    encoder_units: [256, 256, 256]
++    decoder_units: [32, 64, 128, 256]
++
++  env_hyper:
++    SINGLE_VISUAL_INPUT_SIZE: 16
++    HISTORY_BUFFER_NUM: 5
++    LATENT_VECT_NUM: 24
++
++  config:
++    name: drone_long_traj_scene04
++    map_name: scene04            # scene04
++    actor_learning_rate: 1e-4 # adam
++    critic_learning_rate: 1e-4 # adam
++    vae_learning_rate: 5e-4
++    lr_schedule: cosine # ['constant', 'linear', 'cosine']
++    target_critic_alpha: 0.2
++    obs_rms: True
++    ret_rms: False
++    critic_iterations: 16
++    critic_method: td-lambda # ['td-lambda', 'one-step']
++    lambda: 0.95
++    num_batch: 4
++    gamma: 0.99
++    betas: [0.7, 0.95] # adam
++    steps_num: 32
++    grad_norm: 1.0
++    truncate_grads: True
++    num_actors: 128
++    save_interval: 50
++    max_epochs: 600 # total training iterations
++    domain_randomization: True
++
++    # Low Pass Filter
++    LPF_train: True
++    LPF_val: 0.5
++
++    player:
++      determenistic: True
++      games_num: 1
++      num_actors: 1
++      print_stats: True
++      LPF_eval: True
++      LPF_val: 0.5
+diff --git a/examples/cfg/gradnav_vla_moe/drone_long_task_scene04.yaml b/examples/cfg/gradnav_vla_moe/drone_long_task_scene04.yaml
+new file mode 100644
+index 0000000..14127c1
+--- /dev/null
++++ b/examples/cfg/gradnav_vla_moe/drone_long_task_scene04.yaml
+@@ -0,0 +1,85 @@
++# scene04（本專案場景）用的設定，複製自 examples/cfg/gradnav_vla_moe/drone_long_task.yaml。
++# 差異只有下面標了「scene04」的幾行，其餘完全沿用原作。
++params:
++  diff_env:
++    name: DroneVLALongTaskEnv
++    stochastic_env: True
++    episode_length: 700          # scene04: 路線 27 m，500 步（25 s）不夠，放到 700
++    MM_caching_frequency: 16
++
++  network:
++    actor: TaskAwareMoEActor
++    actor_mlp:
++      obs_units: [512, 256, 128]     # MLP for proprioception
++      vlm_units: [512, 256, 128]     # MLP for VLM features
++      fusion_units: [256, 128, 64]    # Final fusion before action output
++      activation: elu
++
++    moe:
++      num_experts: 2                 # Number of full-stack experts
++      top_k: 2                       # Use top-k for sparsity and stability
++      dropout: 0.1                   # Optional (currently unused)
++      lambda_balance: 7.5
++      lambda_entropy: 0.1
++      gate_mlp:
++        units: [256, 128, 64]        # MLP for gate
++        activation: relu
++
++    critic: TaskAwareCriticMLP
++    critic_mlp:
++      obs_units: [512, 256, 128]
++      vlm_units: [512, 256, 128]
++      fusion_units: [256, 128, 64]
++      activation: elu
++
++  vae:
++    kl_weight: 1.0
++    encoder_units: [256, 256, 256]
++    decoder_units: [32, 64, 128, 256]
++
++  env_hyper:
++    VLM_FEATURE_SIZE: 512
++    SINGLE_VISUAL_INPUT_SIZE: 32
++    HISTORY_BUFFER_NUM: 5
++    LATENT_VECT_NUM: 24
++    DEPTH_DATA: False
++
++  config:
++    name: drone_vla_long_task_scene04
++    map_name: scene04            # scene04
++    actor_learning_rate: 1e-4
++    critic_learning_rate: 1e-4
++    vae_learning_rate: 1e-4
++    vel_net_learning_rate: 1e-4
++    lr_schedule: cosine
++    target_critic_alpha: 0.2
++    aux_loss_weight: 0.5 # Importance of MoE auxiliary loss
++    curriculum: False
++    obs_rms: True
++    ret_rms: False
++    critic_iterations: 16
++    critic_method: td-lambda
++    lambda: 0.95
++    num_batch: 4
++    gamma: 0.99
++    betas: [0.7, 0.95]
++    steps_num: 32
++    grad_norm: 1.0
++    truncate_grads: True
++    num_actors: 128
++    save_interval: 50
++    max_epochs: 1000
++
++    domain_randomization: True
++
++    LPF_train: True
++    LPF_val: 0.5
++
++    player:
++      task: 0 # [0,1,2,3]; only work when num_actors = 1
++      determenistic: True
++      games_num: 1
++      num_actors: 1
++      print_stats: True
++      LPF_eval: True
++      LPF_val: 0.5
+diff --git a/examples/cfg/gradnav_vla_moe/drone_orbit_sunny.yaml b/examples/cfg/gradnav_vla_moe/drone_orbit_sunny.yaml
+new file mode 100644
+index 0000000..6efefc7
+--- /dev/null
++++ b/examples/cfg/gradnav_vla_moe/drone_orbit_sunny.yaml
+@@ -0,0 +1,85 @@
++# sunny_baseball_field 繞箱子檢查任務（本專案新增，2026-09-21），環境 envs/drone_vla_orbit.py。
++# 複製自 examples/cfg/gradnav_vla_moe/drone_long_task.yaml，差異只有標了「orbit」的幾行。
++params:
++  diff_env:
++    name: DroneVLAOrbitEnv       # orbit
++    stochastic_env: True
++    episode_length: 700          # orbit: 35 s，半徑 2.5 m、0.5 m/s 約 1.1 圈
++    MM_caching_frequency: 16
++
++  network:
++    actor: TaskAwareMoEActor
++    actor_mlp:
++      obs_units: [512, 256, 128]     # MLP for proprioception
++      vlm_units: [512, 256, 128]     # MLP for VLM features
++      fusion_units: [256, 128, 64]    # Final fusion before action output
++      activation: elu
++
++    moe:
++      num_experts: 2                 # Number of full-stack experts
++      top_k: 2                       # Use top-k for sparsity and stability
++      dropout: 0.1                   # Optional (currently unused)
++      lambda_balance: 7.5
++      lambda_entropy: 0.1
++      gate_mlp:
++        units: [256, 128, 64]        # MLP for gate
++        activation: relu
++
++    critic: TaskAwareCriticMLP
++    critic_mlp:
++      obs_units: [512, 256, 128]
++      vlm_units: [512, 256, 128]
++      fusion_units: [256, 128, 64]
++      activation: elu
++
++  vae:
++    kl_weight: 1.0
++    encoder_units: [256, 256, 256]
++    decoder_units: [32, 64, 128, 256]
++
++  env_hyper:
++    VLM_FEATURE_SIZE: 512
++    SINGLE_VISUAL_INPUT_SIZE: 32
++    HISTORY_BUFFER_NUM: 5
++    LATENT_VECT_NUM: 24
++    DEPTH_DATA: False
++
++  config:
++    name: drone_vla_orbit_sunny  # orbit
++    map_name: sunny_baseball_field  # orbit
++    actor_learning_rate: 1e-4
++    critic_learning_rate: 1e-4
++    vae_learning_rate: 1e-4
++    vel_net_learning_rate: 1e-4
++    lr_schedule: cosine
++    target_critic_alpha: 0.2
++    aux_loss_weight: 0.5 # Importance of MoE auxiliary loss
++    curriculum: False
++    obs_rms: True
++    ret_rms: False
++    critic_iterations: 16
++    critic_method: td-lambda
++    lambda: 0.95
++    num_batch: 4
++    gamma: 0.99
++    betas: [0.7, 0.95]
++    steps_num: 32
++    grad_norm: 1.0
++    truncate_grads: True
++    num_actors: 128
++    save_interval: 50
++    max_epochs: 1000
++
++    domain_randomization: True
++
++    LPF_train: True
++    LPF_val: 0.5
++
++    player:
++      task: 0 # orbit: 0 = 順時針、1 = 逆時針；only work when num_actors = 1
++      determenistic: True
++      games_num: 1
++      num_actors: 1
++      print_stats: True
++      LPF_eval: True
++      LPF_val: 0.5
+diff --git a/examples/cfg/gradnav_vla_moe/drone_orbit_sunny_v2.yaml b/examples/cfg/gradnav_vla_moe/drone_orbit_sunny_v2.yaml
+new file mode 100644
+index 0000000..f272a33
+--- /dev/null
++++ b/examples/cfg/gradnav_vla_moe/drone_orbit_sunny_v2.yaml
+@@ -0,0 +1,89 @@
++# sunny_baseball_field 繞箱子檢查任務 v2（本專案新增，2026-09-26），環境 envs/drone_vla_orbit.py。
++# 複製自 drone_orbit_sunny.yaml（v1），差異只有標了「v2」的幾行：env_hyper 的三個 ORBIT_* 開關與 config.name。
++# 三個開關的意義與原因見 envs/drone_vla_orbit.py 檔頭、/home/jeremy/drone/notes/10-orbit-task-grad-nav.md §10。
++params:
++  diff_env:
++    name: DroneVLAOrbitEnv       # orbit
++    stochastic_env: True
++    episode_length: 700          # orbit: 35 s，半徑 2.5 m、0.5 m/s 約 1.1 圈
++    MM_caching_frequency: 16
++
++  network:
++    actor: TaskAwareMoEActor
++    actor_mlp:
++      obs_units: [512, 256, 128]     # MLP for proprioception
++      vlm_units: [512, 256, 128]     # MLP for VLM features
++      fusion_units: [256, 128, 64]    # Final fusion before action output
++      activation: elu
++
++    moe:
++      num_experts: 2                 # Number of full-stack experts
++      top_k: 2                       # Use top-k for sparsity and stability
++      dropout: 0.1                   # Optional (currently unused)
++      lambda_balance: 7.5
++      lambda_entropy: 0.1
++      gate_mlp:
++        units: [256, 128, 64]        # MLP for gate
++        activation: relu
++
++    critic: TaskAwareCriticMLP
++    critic_mlp:
++      obs_units: [512, 256, 128]
++      vlm_units: [512, 256, 128]
++      fusion_units: [256, 128, 64]
++      activation: elu
++
++  vae:
++    kl_weight: 1.0
++    encoder_units: [256, 256, 256]
++    decoder_units: [32, 64, 128, 256]
++
++  env_hyper:
++    VLM_FEATURE_SIZE: 512
++    SINGLE_VISUAL_INPUT_SIZE: 32
++    HISTORY_BUFFER_NUM: 5
++    LATENT_VECT_NUM: 24
++    DEPTH_DATA: False
++    ORBIT_PROGRESS_REWARD: 2.0   # v2: 繞圈進度獎勵權重（完美繞圈每步 +2、停住 0、反方向 −2）
++    ORBIT_OBST_MIN_Z: 0.30       # v2: 避障點雲去掉 z < 0.30 m 的點（地面），關掉「飛低白拿避障分」
++    ORBIT_OBS_FRAME: heading     # v2: 姿態用去掉 yaw 的四元數、速度用機頭座標系（前、左、上）
++
++  config:
++    name: drone_vla_orbit_sunny_v2  # v2
++    map_name: sunny_baseball_field  # orbit
++    actor_learning_rate: 1e-4
++    critic_learning_rate: 1e-4
++    vae_learning_rate: 1e-4
++    vel_net_learning_rate: 1e-4
++    lr_schedule: cosine
++    target_critic_alpha: 0.2
++    aux_loss_weight: 0.5 # Importance of MoE auxiliary loss
++    curriculum: False
++    obs_rms: True
++    ret_rms: False
++    critic_iterations: 16
++    critic_method: td-lambda
++    lambda: 0.95
++    num_batch: 4
++    gamma: 0.99
++    betas: [0.7, 0.95]
++    steps_num: 32
++    grad_norm: 1.0
++    truncate_grads: True
++    num_actors: 128
++    save_interval: 50
++    max_epochs: 1000
++
++    domain_randomization: True
++
++    LPF_train: True
++    LPF_val: 0.5
++
++    player:
++      task: 0 # orbit: 0 = 順時針、1 = 逆時針；only work when num_actors = 1
++      determenistic: True
++      games_num: 1
++      num_actors: 1
++      print_stats: True
++      LPF_eval: True
++      LPF_val: 0.5
+diff --git a/examples/cfg/gradnav_vla_moe/drone_orbit_sunny_v3_latency.yaml b/examples/cfg/gradnav_vla_moe/drone_orbit_sunny_v3_latency.yaml
+new file mode 100644
+index 0000000..38a16de
+--- /dev/null
++++ b/examples/cfg/gradnav_vla_moe/drone_orbit_sunny_v3_latency.yaml
+@@ -0,0 +1,113 @@
++# sunny_baseball_field 繞箱子檢查任務 v3：加真機延遲（本專案新增，2026-10-20），環境 envs/drone_vla_orbit.py。
++# 複製自 drone_orbit_sunny_v2.yaml，差異只有標了「v3」的幾行：env_hyper 的 LATENCY_MODEL、config.name、
++# max_epochs、critic_warmup_epochs。獎勵、場景、指令、起點分布、網路都和 v2 相同（v2 的三個 ORBIT_* 開關照舊）。
++# 背景：v2 10/19 實飛上下振盪，原因是真機的指令延遲與馬達反應（模擬器原本沒有）。延遲模型見
++# envs/assets/command_latency.py 檔頭；紀錄 /home/jeremy/drone/notes/11-orbit-latency-sim.md。
++# 從 v2 接著訓練（使用者 10/20 選）。啟動（pro 6000）：
++#   ORBIT_LOGROOT=examples/logs/DroneVLAOrbitEnv_v3_latency \
++#   ORBIT_CKPT=$HOME/drone/repos/grad_nav/examples/logs/DroneVLAOrbitEnv/gradnav_MoE/sunny_baseball_field/09-26-2026-17-05-22/final_policy.pt \
++#   ~/drone/tools/train_orbit.sh examples/cfg/gradnav_vla_moe/drone_orbit_sunny_v3_latency.yaml
++# 部署前提：機上程式的 thrust_exponent 要改成 1.3（= 下面的 p_prog；10/19 實飛時是 1.67）。
++params:
++  diff_env:
++    name: DroneVLAOrbitEnv       # orbit
++    stochastic_env: True
++    episode_length: 700          # orbit: 35 s，半徑 2.5 m、0.5 m/s 約 1.1 圈
++    MM_caching_frequency: 16
++
++  network:
++    actor: TaskAwareMoEActor
++    actor_mlp:
++      obs_units: [512, 256, 128]     # MLP for proprioception
++      vlm_units: [512, 256, 128]     # MLP for VLM features
++      fusion_units: [256, 128, 64]    # Final fusion before action output
++      activation: elu
++
++    moe:
++      num_experts: 2                 # Number of full-stack experts
++      top_k: 2                       # Use top-k for sparsity and stability
++      dropout: 0.1                   # Optional (currently unused)
++      lambda_balance: 7.5
++      lambda_entropy: 0.1
++      gate_mlp:
++        units: [256, 128, 64]        # MLP for gate
++        activation: relu
++
++    critic: TaskAwareCriticMLP
++    critic_mlp:
++      obs_units: [512, 256, 128]
++      vlm_units: [512, 256, 128]
++      fusion_units: [256, 128, 64]
++      activation: elu
++
++  vae:
++    kl_weight: 1.0
++    encoder_units: [256, 256, 256]
++    decoder_units: [32, 64, 128, 256]
++
++  env_hyper:
++    VLM_FEATURE_SIZE: 512
++    SINGLE_VISUAL_INPUT_SIZE: 32
++    HISTORY_BUFFER_NUM: 5
++    LATENT_VECT_NUM: 24
++    DEPTH_DATA: False
++    ORBIT_PROGRESS_REWARD: 2.0   # v2: 繞圈進度獎勵權重（完美繞圈每步 +2、停住 0、反方向 −2）
++    ORBIT_OBST_MIN_Z: 0.30       # v2: 避障點雲去掉 z < 0.30 m 的點（地面），關掉「飛低白拿避障分」
++    ORBIT_OBS_FRAME: heading     # v2: 姿態用去掉 yaw 的四元數、速度用機頭座標系（前、左、上）
++    LATENCY_MODEL:               # v3: 真機的指令延遲＋推力的馬達反應；範圍 = 每架每回合均勻隨機
++      enabled: True
++      delay: True
++      delay_ms: [30, 100]        # 基本延遲（10/19 實測約 55 ms）
++      jitter_ms: [0, 30]         # 每一筆指令再各自加的延遲
++      motor: True
++      tau_up_ms: [15, 50]        # 推力加大的一階反應時間
++      tau_dn_ms: [50, 180]       # 推力減小的一階反應時間
++      p_real: [1.1, 1.6]         # 真機推力 ∝ 油門^p_real
++      u_hover: [0.62, 0.69]      # 標稱機體的懸停油門（隨電池電壓變）
++      p_prog: 1.3                # 機上程式的 thrust_exponent（部署前要改成 1.3）
++      t_hover_prog: 0.65         # 機上程式的 T_hover
++      f_hover_prog: 0.2438       # 部署包 meta 的 hover_thrust_frac
++      thrust_ref: max_thrust     # 使用者 10/20 選 (b)：推力 = max_thrust·0.2438·(y/u_hover)^p_real，原本的質量、max_thrust 隨機化照舊
++      hist_len: 6
++      hold_start_s: 0.0
++
++  config:
++    name: drone_vla_orbit_sunny_v3_latency  # v3
++    map_name: sunny_baseball_field  # orbit
++    actor_learning_rate: 1e-4
++    critic_learning_rate: 1e-4
++    vae_learning_rate: 1e-4
++    vel_net_learning_rate: 1e-4
++    lr_schedule: cosine
++    target_critic_alpha: 0.2
++    aux_loss_weight: 0.5 # Importance of MoE auxiliary loss
++    curriculum: False
++    obs_rms: True
++    ret_rms: False
++    critic_iterations: 16
++    critic_method: td-lambda
++    lambda: 0.95
++    num_batch: 4
++    gamma: 0.99
++    betas: [0.7, 0.95]
++    steps_num: 32
++    grad_norm: 1.0
++    truncate_grads: True
++    num_actors: 128
++    save_interval: 50
++    max_epochs: 500              # v3: 從 v2 接著訓練（--checkpoint）；cosine 學習率 1e-4 → 1e-5 重新跑 500 輪
++    critic_warmup_epochs: 20     # v3: 前 20 輪只訓練 critic 與 VAE、actor 不更新（algorithms/gradnav_vla_moe.py）
++
++    domain_randomization: True
++
++    LPF_train: True
++    LPF_val: 0.5
++
++    player:
++      task: 0 # orbit: 0 = 順時針、1 = 逆時針；only work when num_actors = 1
++      determenistic: True
++      games_num: 1
++      num_actors: 1
++      print_stats: True
++      LPF_eval: True
++      LPF_val: 0.5
+diff --git a/examples/cfg/gradnav_vla_moe/drone_orbit_sunny_v4_integrator.yaml b/examples/cfg/gradnav_vla_moe/drone_orbit_sunny_v4_integrator.yaml
+new file mode 100644
+index 0000000..069cce6
+--- /dev/null
++++ b/examples/cfg/gradnav_vla_moe/drone_orbit_sunny_v4_integrator.yaml
+@@ -0,0 +1,122 @@
++# sunny_baseball_field 繞箱子檢查任務 v4：v3 加高度積分器（本專案新增，2026-10-29），環境 envs/drone_vla_orbit.py。
++# 複製自 drone_orbit_sunny_v3_latency.yaml，差異只有標了「v4」的幾行：env_hyper 的 HEIGHT_INTEGRATOR、ORBIT_START_MODE、
++# LATENCY_MODEL 的 delay_ms 與 tau_dn_ms 範圍；config 的 name、學習率、save_interval、max_epochs。
++# 獎勵、場景、指令、起點分布、網路都和 v3 相同。
++# 背景：v3 第 150 輪驗收部分通過——高度誤差約 10 cm（policy 沒有積分作用，機體每重 1% 飛低約 1.1 cm），
++# 延遲 100 ms 與推力減小反應 180 ms 時輕機體上下擺動。紀錄 /home/jeremy/drone/notes/12-orbit-v4-height-integrator.md。
++# 從 v3 第 150 輪接著訓練。啟動（pro 6000）：
++#   ORBIT_LOGROOT=examples/logs/DroneVLAOrbitEnv_v4_integrator \
++#   ORBIT_CKPT=$HOME/drone/repos/grad_nav/examples/logs/DroneVLAOrbitEnv_v3_latency/gradnav_MoE/sunny_baseball_field/10-20-2026-00-47-40/policy_iter150_reward4235.914.pt \
++#   ~/drone/tools/train_orbit.sh examples/cfg/gradnav_vla_moe/drone_orbit_sunny_v4_integrator.yaml
++# 部署前提：機上程式的 thrust_exponent 要改成 1.3（= 下面的 p_prog）；機上 orbit_runtime.py 要加一樣的高度積分器與回合開頭
++# （HEIGHT_INTEGRATOR、ORBIT_START_MODE），部署包 meta 會記這些參數。
++params:
++  diff_env:
++    name: DroneVLAOrbitEnv       # orbit
++    stochastic_env: True
++    episode_length: 700          # orbit: 35 s，半徑 2.5 m、0.5 m/s 約 1.1 圈
++    MM_caching_frequency: 16
++
++  network:
++    actor: TaskAwareMoEActor
++    actor_mlp:
++      obs_units: [512, 256, 128]     # MLP for proprioception
++      vlm_units: [512, 256, 128]     # MLP for VLM features
++      fusion_units: [256, 128, 64]    # Final fusion before action output
++      activation: elu
++
++    moe:
++      num_experts: 2                 # Number of full-stack experts
++      top_k: 2                       # Use top-k for sparsity and stability
++      dropout: 0.1                   # Optional (currently unused)
++      lambda_balance: 7.5
++      lambda_entropy: 0.1
++      gate_mlp:
++        units: [256, 128, 64]        # MLP for gate
++        activation: relu
++
++    critic: TaskAwareCriticMLP
++    critic_mlp:
++      obs_units: [512, 256, 128]
++      vlm_units: [512, 256, 128]
++      fusion_units: [256, 128, 64]
++      activation: elu
++
++  vae:
++    kl_weight: 1.0
++    encoder_units: [256, 256, 256]
++    decoder_units: [32, 64, 128, 256]
++
++  env_hyper:
++    VLM_FEATURE_SIZE: 512
++    SINGLE_VISUAL_INPUT_SIZE: 32
++    HISTORY_BUFFER_NUM: 5
++    LATENT_VECT_NUM: 24
++    DEPTH_DATA: False
++    ORBIT_PROGRESS_REWARD: 2.0   # v2: 繞圈進度獎勵權重（完美繞圈每步 +2、停住 0、反方向 −2）
++    ORBIT_OBST_MIN_Z: 0.30       # v2: 避障點雲去掉 z < 0.30 m 的點（地面），關掉「飛低白拿避障分」
++    ORBIT_OBS_FRAME: heading     # v2: 姿態用去掉 yaw 的四元數、速度用機頭座標系（前、左、上）
++    LATENCY_MODEL:               # v3: 真機的指令延遲＋推力的馬達反應；範圍 = 每架每回合均勻隨機
++      enabled: True
++      delay: True
++      delay_ms: [30, 120]        # v4: 加寬（v3 [30, 100]）。基本延遲（10/19 實測常見 55～60 ms、約 30～120）
++      jitter_ms: [0, 30]         # 每一筆指令再各自加的延遲
++      motor: True
++      tau_up_ms: [15, 50]        # 推力加大的一階反應時間
++      tau_dn_ms: [50, 200]       # v4: 加寬（v3 [50, 180]）。推力減小的一階反應時間（10/19 實測 60～150 ms）
++      p_real: [1.1, 1.6]         # 真機推力 ∝ 油門^p_real
++      u_hover: [0.62, 0.69]      # 標稱機體的懸停油門（隨電池電壓變）
++      p_prog: 1.3                # 機上程式的 thrust_exponent（部署前要改成 1.3）
++      t_hover_prog: 0.65         # 機上程式的 T_hover
++      f_hover_prog: 0.2438       # 部署包 meta 的 hover_thrust_frac
++      thrust_ref: max_thrust     # 使用者 10/20 選 (b)：推力 = max_thrust·0.2438·(y/u_hover)^p_real，原本的質量、max_thrust 隨機化照舊
++      hist_len: 6
++      hold_start_s: 0.0
++    HEIGHT_INTEGRATOR:           # v4: 推力再加高度積分 f_I（envs/assets/height_integrator.py），消除固定高度偏差
++      enabled: True
++      k_I: 0.05                  # 每秒每公尺高度誤差加多少推力比例（懸停 0.2438）
++      f_max: 0.06               # |f_I| 上限（約懸停的 25%）
++      freeze_s: 0.0               # 開頭幾秒不累加
++      e_clip: 0.15               # 累加前把 H − z 限制在 ±e_clip m（開頭離目標很遠時不要累積過頭）
++    ORBIT_START_MODE: deploy_warm    # v4: 回合開頭和機上 reset() 一樣（標稱起始推力、VAE 歷史與 LPF 重新開始）
++
++  config:
++    name: drone_vla_orbit_sunny_v4_integrator  # v4
++    map_name: sunny_baseball_field  # orbit
++    actor_learning_rate: 5e-5   # v4: v3 是 1e-4（第 150 輪時約 8e-5）
++    critic_learning_rate: 5e-5   # v4: v3 是 1e-4（第 150 輪時約 8e-5）
++    vae_learning_rate: 5e-5   # v4: v3 是 1e-4（第 150 輪時約 8e-5）
++    vel_net_learning_rate: 5e-5   # v4: v3 是 1e-4（第 150 輪時約 8e-5）
++    lr_schedule: cosine
++    target_critic_alpha: 0.2
++    aux_loss_weight: 0.5 # Importance of MoE auxiliary loss
++    curriculum: False
++    obs_rms: True
++    ret_rms: False
++    critic_iterations: 16
++    critic_method: td-lambda
++    lambda: 0.95
++    num_batch: 4
++    gamma: 0.99
++    betas: [0.7, 0.95]
++    steps_num: 32
++    grad_norm: 1.0
++    truncate_grads: True
++    num_actors: 128
++    save_interval: 25            # v4: 多存幾份候選（v3 每 50 輪）
++    max_epochs: 300              # v4: 從 v3 第 150 輪接著訓練（--checkpoint）；cosine 學習率 5e-5 → 1e-5
++    critic_warmup_epochs: 20     # 前 20 輪只訓練 critic 與 VAE、actor 不更新（v4 環境多了積分器，critic 要重新適應）
++
++    domain_randomization: True
++
++    LPF_train: True
++    LPF_val: 0.5
++
++    player:
++      task: 0 # orbit: 0 = 順時針、1 = 逆時針；only work when num_actors = 1
++      determenistic: True
++      games_num: 1
++      num_actors: 1
++      print_stats: True
++      LPF_eval: True
++      LPF_val: 0.5

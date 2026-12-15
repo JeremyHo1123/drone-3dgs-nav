@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+  fastdds_localhost_shm_10mb.xml — 2026-10-06 相機影像中斷排查（設定 F）
+  取代 ROS_LOCALHOST_ONLY=1，同時把 Fast DDS 共享記憶體區塊從預設 512 KB 加大到 10 MB。
+  - UDP 只用 127.0.0.1：和 Humble 的 rmw_fastrtps 在 ROS_LOCALHOST_ONLY=1 時的做法相同（同網段的其他電腦看不到、也送不進來）
+  - 共享記憶體 10 MB：一張 640×360 rgb8 影像 691,200 bytes，比預設 512 KB 還大
+  用法：FASTRTPS_DEFAULT_PROFILES_FILE=<本檔>，而且 ROS_LOCALHOST_ONLY 不能是 1
+       （是 1 時 Humble 會另外加一組預設傳輸，2026-10-06 檢查 E 實測：每個程式同時有 0.5 MB 與 10 MB 兩塊）
+-->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+    <transport_descriptors>
+        <transport_descriptor>
+            <transport_id>shm_10mb</transport_id>
+            <type>SHM</type>
+            <segment_size>10485760</segment_size>
+        </transport_descriptor>
+        <transport_descriptor>
+            <transport_id>udp_localhost</transport_id>
+            <type>UDPv4</type>
+            <interfaceWhiteList>
+                <address>127.0.0.1</address>
+            </interfaceWhiteList>
+        </transport_descriptor>
+    </transport_descriptors>
+    <participant profile_name="localhost_shm_10mb" is_default_profile="true">
+        <rtps>
+            <userTransports>
+                <transport_id>shm_10mb</transport_id>
+                <transport_id>udp_localhost</transport_id>
+            </userTransports>
+            <useBuiltinTransports>false</useBuiltinTransports>
+        </rtps>
+    </participant>
+</profiles>

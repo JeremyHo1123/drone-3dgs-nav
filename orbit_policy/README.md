@@ -14,7 +14,7 @@ Two versions are published. Both complete a full lap in every simulator episode 
 |---|---|---|
 | Weights | [`orbit-policy-v4`](https://github.com/JeremyHo1123/drone-3dgs-nav/releases/tag/orbit-policy-v4) → `orbit_policy/bundle_v4/` | [`orbit-policy-v2`](https://github.com/JeremyHo1123/drone-3dgs-nav/releases/tag/orbit-policy-v2) → `orbit_policy/bundle_v2/` |
 | Trained | 2026-10-29, with the real drone's command latency and motor response, plus a height integrator | 2026-09-27, in the ideal simulator (a command acts in the same step) |
-| Real drone | Deployed, not flown yet | Oscillated up and down within 1–2 s on its first real flight (2026-10-19), see [v2](#the-v2-policy) |
+| Real drone | Flight-tested outdoors on the real drone (October 2026) | Oscillated up and down within 1–2 s on its first real flight (2026-10-19), see [v2](#the-v2-policy) |
 
 Everything below is about v4 unless it says v2; [The v2 policy](#the-v2-policy) has v2's numbers and commands.
 
@@ -32,7 +32,7 @@ From `run_in_sim.py` with its defaults (start south of the box, nominal airframe
 
 The radius error is real, not a measurement artefact: the policy flies on the inside of the circle. In the acceptance test before deployment — 16 randomised airframes and start points in each of nine latency / motor settings — it completed a lap in 16 of 16 episodes every time, with height RMS 3.0–3.7 cm and radius RMS 30–33 cm. In the harshest stress setting (longest delay, slowest motors, least thrust margin) height RMS rose to 5.4 cm.
 
-**Real-drone status:** this checkpoint is deployed on the drone (Jetson Orin Nano + Pixhawk 6X, PX4 v1.17, MAVROS) but **has not flown yet**. An earlier version (v2) oscillated up and down on its first real flight because the simulator had no command latency; v3 and v4 were retrained with the latency and motor-response model that is now part of the simulator patch.
+**Real-drone status:** this checkpoint was deployed on the drone (Jetson Orin Nano + Pixhawk 6X, PX4 v1.17, MAVROS) and **flight-tested outdoors in October 2026**. The onboard flight program, with its hand-over and safety checks, is in [`../deploy/orbit_policy/`](../deploy/orbit_policy/) (documentation in Traditional Chinese). An earlier version (v2) oscillated up and down on its first real flight because the simulator had no command latency; v3 and v4 were retrained with the latency and motor-response model that is now part of the simulator patch.
 
 ## What is here
 
@@ -55,7 +55,7 @@ The weights are in the [`orbit-policy-v4` release](https://github.com/JeremyHo11
 
 The CLIP image encoder (`openai/clip-vit-base-patch16`, about 600 MB) is downloaded from Hugging Face on first use.
 
-**Not published:** the training code — the changes to grad_nav's training algorithm, the training configs, and the training and acceptance scripts.
+**Training code:** published since December 2026 — the training-side patch [`configs/grad_nav/grad_nav_training_v4.patch`](../configs/grad_nav/README.md), the training and acceptance scripts in [`tools/`](../tools/), and the onboard flight program in [`deploy/orbit_policy/`](../deploy/orbit_policy/). See the Chinese overview, [`README.md`](../README.md).
 
 ## Quick check, no simulator needed
 

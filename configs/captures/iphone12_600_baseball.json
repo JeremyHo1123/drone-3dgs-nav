@@ -1,0 +1,37 @@
+{
+    "camera": {
+        "model": "OPENCV",
+        "height": 1920,
+        "width": 1080,
+        "_comment": "Intrinsics COLMAP self-calibrated on THIS video (IMG_2363.MOV), read from workspace/baseball_field/sfm/transforms.json after the SfM stage. They must match what the SfM used, because solvePnP distance is proportional to fx and a wrong fx scales the whole scene silently. See scenes/scene04/README.md.",
+        "intrinsics_matrix": [
+            [
+                1664.408839767174,
+                0.0,
+                540.0
+            ],
+            [
+                0.0,
+                1661.2720819238248,
+                960.0
+            ],
+            [
+                0.0,
+                0.0,
+                1.0
+            ]
+        ],
+        "distortion_coefficients": [
+            0.09664715261564512,
+            -0.13149127907015876,
+            -0.0001050979551592604,
+            -0.000371322440876321
+        ]
+    },
+    "extractor": {
+        "num_images": 600,
+        "num_marked": 20,
+        "marker_length": 0.144,
+        "marker_id": 0
+    }
+}

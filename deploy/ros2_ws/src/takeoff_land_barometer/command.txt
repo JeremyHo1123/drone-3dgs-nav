@@ -1,0 +1,153 @@
+conda deactivate
+source /opt/ros/humble/setup.bash
+source ~/drone_ws_jeremy/install/setup.bash
+
+    # Same flight as takeoff_land, but the ALTITUDE comes from the BAROMETER
+    # (x/y still GPS). PX4 parameters are NOT changed.
+    ros2 launch takeoff_land_barometer takeoff_land_barometer.launch.py \
+        target_alt:=2.0        \
+        hover_time:=8.0        \
+        descent_speed:=0.3     \
+        max_pos_error:=0.5     \
+        max_vz:=1.0            \
+        max_alt_error:=0.5
+
+------------------------------------------------------------------------
+WHAT IS DIFFERENT FROM takeoff_land (everything else is identical)
+------------------------------------------------------------------------
+
+  The node is takeoff_land's TakeoffLandNode + a barometric altitude layer
+  (takeoff_land_barometer/baro_altitude.py). Since 2026-09-14 every
+  setpoint z is sent as
+
+      z_sp  = nominal + corr
+      corr  = clamp(baro_gain * drift, +-baro_max_cmd_offset)
+      drift = low-pass over baro_tau_s of (EKF altitude - barometric altitude)
+
+  PX4 flies the EKF altitude at its own speed; the barometer only removes
+  slow GPS-height drift. The correction is FROZEN while climbing or
+  descending (|vz| > baro_freeze_vz, and baro_freeze_hold_s after), below
+  baro_ground_effect_alt (1.0 m) and while the barometer stream is stale.
+  Why: in the 2026-09-14 flights the barometer read 1.5-2.9 m too HIGH for
+  10-25 s after the climb, and the first version (z_sp = z_ekf + 0.7 *
+  (alt_target - alt_baro), 1 s low-pass) pushed the drone down to 0.14-0.48 m.
+  A sudden GPS jump now moves the drone like takeoff_land does (the altitude
+  estimate shows it; max_alt_error may abort and land).
+
+  PRE-FLIGHT ground reference (replaces the EKF-only check):
+    barometer (filtered): rate >= 5 Hz, std < 0.08 m, spread <= 0.30 m
+    EKF z:                std < ekf_gate_std (0.15 m), spread <= 0.5 m
+                          (|z| check effectively OFF: max_ground_z 1000)
+  Terminal shows  balt=<EKF alt - corr>(BARO|HOLD|EKF-LOCK|STALE)  corr=...  ekf_alt=...
+
+  ABORTS added: barometer stream lost > baro_stale_abort_s (5 s) -> AUTO.LAND.
+  max_alt_error is measured on balt (EKF altitude - correction).
+
+  PX4 HEIGHT SOURCE (2026-09-14 night): before the ground reference the node
+  reads EKF2_HGT_REF / EKF2_GPS_CTRL / EKF2_BARO_CTRL through MAVROS and logs
+    [BARO] PX4 height source: EKF2_HGT_REF=... -> EKF height follows the GPS|BAROMETER
+  GPS altitude fusion ON  -> baro_gain (0.3)             PX4 on the GPS height
+  GPS altitude fusion OFF -> baro_gain_px4_baro (0.0)    PX4 on the barometer
+                             (EKF2_HGT_REF 0 + EKF2_GPS_CTRL 5 since 2026-09-14 23:08)
+  not readable within baro_px4_check_timeout_s (40 s) -> 0.0
+  With PX4 on the barometer corr stays 0 and balt = ekf_alt: the barometer is
+  already inside PX4's estimate and must not be added a second time.
+  NANGUARD (same night): non-finite EKF z / vz never reach the setpoint; a
+  non-finite EKF z for longer than baro_stale_s aborts (AUTO.LAND).
+
+------------------------------------------------------------------------
+PARAMETERS (new; the rest are takeoff_land's — see takeoff_land/command.txt)
+------------------------------------------------------------------------
+
+  baro_gain               0.3   fraction of the drift estimate applied (2026-09-14;
+                                1.0 = full correction, best average in the replay)
+                                used while PX4's EKF height follows the GPS
+  baro_gain_px4_baro      0.0   gain while PX4 flies on the barometer (2026-09-14 night)
+  baro_px4_check          true  read the PX4 height source, choose the gain
+  baro_px4_check_timeout_s 40   s; not readable -> gain 0
+  baro_tau_s              8.0   drift-correction time constant, s (2026-09-14)
+  baro_raw_tau_s          1.0   low-pass on the raw barometer (pre-flight gate)
+  baro_freeze_vz          0.15  |vz| m/s above which the correction is frozen
+  baro_freeze_hold_s      3.0   frozen this long after the vertical motion, s
+  baro_ground_effect_alt  1.0   below this: correction frozen
+  baro_blend_s            2.0   unused since 2026-09-14
+  baro_glitch_m           1.5   single-sample outlier rejection
+  baro_stale_s            1.0   no sample -> correction frozen
+  baro_stale_abort_s      5.0   no sample -> abort (0 = never)
+  baro_max_cmd_offset     1.5   |correction| bound, m
+  baro_gate_std           0.08  pre-flight, filtered barometer std
+  baro_gate_drift         0.30  pre-flight, filtered barometer peak-to-peak
+  baro_min_rate_hz        5.0   pre-flight, /mavros/altitude rate
+  ekf_gate_std            0.15  pre-flight, EKF z std (takeoff_land: 0.08)
+  max_ground_z            1000  (takeoff_land: 1.0)
+  max_ground_drift        0.5   (takeoff_land: 0.2)
+
+------------------------------------------------------------------------
+FIRST TEST (propellers OFF, then a low hover)
+------------------------------------------------------------------------
+
+  1. Pixhawk powered >= 3 min before the ground reference (barometer warm-up).
+  2. Propellers OFF: launch, read "Ground reference OK. baro h_ground=... |
+     EKF ground_z=... | offset ekf-baro=..." and the balt= line (should sit
+     near 0.00 m EKF-LOCK). Kill-switch test as documented for takeoff_land.
+  3. target_alt:=1.5 hover: balt= is the EKF altitude minus the correction;
+     corr= should stay small (|corr| <= 0.5 m with baro_gain 0.3) and change
+     slowly. Mode HOLD while climbing/descending is expected.
+
+------------------------------------------------------------------------
+OPSIONAL: PX4 JUGA MEMAKAI BAROMETER (EKF2_HGT_REF 0 + EKF2_GPS_CTRL 5)
+------------------------------------------------------------------------
+
+  Package ini bekerja TANPA mengubah parameter PX4. Tetapi PX4 sendiri masih
+  memegang tinggi GPS di EKF-nya (EKF2_HGT_REF 1, EKF2_GPS_CTRL 7), jadi
+  jitter cepat GPS masih masuk lewat kecepatan vertikal EKF, dan gate
+  pra-terbang tetap menolak kalau EKF z bergoyang cepat.
+
+  Lebih kuat: pindahkan referensi tinggi EKF ke barometer dan matikan tinggi
+  GPS. Teruji 2026-09-13 13:07 dan 13:15 (statis 90 s: EKF z 0.42 m p2p vs
+  GPS 1.7-2.7 m). Dikembalikan ke GPS pada 13:4x atas permintaan pemilik.
+  Package barometer tetap kompatibel: EKF z lalu ~ barometer, offset ~ tetap.
+
+    EKF2_HGT_REF   1 (GPS)  -> 0 (Baro)   referensi tinggi EKF
+    EKF2_GPS_CTRL  7        -> 5          bit1 (tinggi GPS) OFF; posisi
+                                          horizontal (bit0) + kecepatan 3D
+                                          (bit2) tetap ON.  Keduanya WAJIB:
+                                          HGT_REF 0 saja tidak cukup (13:00,
+                                          z masih ikut GPS, corr +0.99).
+
+  Syarat: drone DISARMED, baling-baling lepas, MAVROS sudah tersambung
+  (ros2 launch takeoff_land mavros_only.launch.py). Ini menulis ke flash
+  Pixhawk dan berlaku untuk SEMUA mode terbang, termasuk Position mode pilot.
+
+  Cara 1 - lewat MAVROS (terminal kedua, setelah source):
+    ros2 service call /mavros/param/pull mavros_msgs/srv/ParamPull "{force_pull: true}"
+    ros2 param set /mavros/param EKF2_HGT_REF 0
+    ros2 param set /mavros/param EKF2_GPS_CTRL 5
+    # baca ulang dari flight controller untuk memastikan:
+    ros2 service call /mavros/param/pull mavros_msgs/srv/ParamPull "{force_pull: true}"
+    ros2 param get /mavros/param EKF2_HGT_REF      # harus 0
+    ros2 param get /mavros/param EKF2_GPS_CTRL     # harus 5
+  Cara 2 - QGroundControl > Vehicle Setup > Parameters, cari EKF2_HGT_REF
+    dan EKF2_GPS_CTRL, ubah, lalu Tools > Reboot Vehicle.
+
+  Setelah menulis: CABUT BATERAI + USB, nyalakan lagi Pixhawk (EKF init bersih),
+  tunggu >= 3 menit (barometer warm-up: -3.5 m dalam 2 menit pertama), baru
+  jalankan package ini. Catat: EKF z di tanah tidak akan 0 (13:15: -3.4 m),
+  itu normal untuk package ini (max_ground_z sudah 1000).
+  Rekam parameter sebelum/sesudah di CLAUDE.md dan knowledge base.
+
+  Efek pada program: tidak ada yang perlu diubah. balt= dan ekf_alt= akan
+  hampir sama; offset ekf-baro hampir konstan.
+  Catatan risiko: barometer hanyut dengan cuaca dan angin/matahari langsung
+  (tutup Pixhawk dengan busa), dan efek tanah (EKF2_GND_EFF_DZ 4.0,
+  EKF2_GND_MAX_HGT 0.5 sudah menangani <= 0.5 m).
+
+  KEMBALIKAN KE GPS (setelah GPS diganti, atau kalau ragu):
+    ros2 param set /mavros/param EKF2_HGT_REF 1
+    ros2 param set /mavros/param EKF2_GPS_CTRL 7
+    ros2 service call /mavros/param/pull mavros_msgs/srv/ParamPull "{force_pull: true}"
+    ros2 param get /mavros/param EKF2_HGT_REF      # harus 1
+    ros2 param get /mavros/param EKF2_GPS_CTRL     # harus 7
+    lalu cabut baterai + USB dan nyalakan lagi Pixhawk.
+  JANGAN pakai write_px4_params:=true di fm_deploy* (kelas induk simulasi
+  akan menulis EKF2_HGT_REF 1 kembali).
