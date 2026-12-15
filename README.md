@@ -44,6 +44,7 @@
 | 訓練存檔 v2、v3、v4（可以接著訓練） | [`orbit-policy-training-checkpoints`](https://github.com/JeremyHo1123/drone-3dgs-nav/releases/tag/orbit-policy-training-checkpoints) | `v2_final_policy.pt`、`v3_policy_iter150.pt`、`v4_policy_iter225.pt` | 各約 21 MB |
 | 陽光棒球場的 3DGS 場景（VLA 訓練與模擬用） | [`sunny_baseball_field-v1`](https://github.com/JeremyHo1123/drone-3dgs-nav/releases/tag/sunny_baseball_field-v1) | `step-000029999.ckpt` | 1.38 GB |
 | scene04 戶外廣場的 3DGS 場景（範例） | [`scene04-v1`](https://github.com/JeremyHo1123/drone-3dgs-nav/releases/tag/scene04-v1) | `step-000029999.ckpt` | 1.83 GB |
+| 原作者程式的快照（grad_nav、SousVide／FiGS／hloc，備份用） | [`upstream-snapshot-20261215`](https://github.com/JeremyHo1123/drone-3dgs-nav/releases/tag/upstream-snapshot-20261215) | `grad_nav_95218ab.tar.gz`、`SousVide_a2400aa_FiGS_11ad36c_hloc_e334220.tar.gz` | 0.7 MB、22.6 MB |
 
 - `weights.pt` 是模型的權重，也就是模型訓練完學到的數字。
 - `reference.pt` 是核對檔：訓練環境事先算好的標準答案。`parity_check.py` 用它確認推論程式算出一模一樣的指令。
@@ -61,6 +62,8 @@ f83b7f68e3529cb97722d4e5bb87b32d49b04862dab874061459954bb570406a  orbit-policy-t
 17a1f1a731040d0f56514a63517dae413f7999bc705690ea5574952ac95e3cbd  orbit-policy-training-checkpoints/v4_policy_iter225.pt
 0b8eda0ec68c2eb3f888c11373e1f2bf9ae2a3446236a15ef56438c564a71a5c  sunny_baseball_field-v1/step-000029999.ckpt
 ff5b1de2195a98770d84a18b154f2a755404fc0316f0fa90a7e361fd203e1d3a  scene04-v1/step-000029999.ckpt
+6f68c65da1e6431b165ad378df5d4a4a691430abd85965f1368060164a918de8  upstream-snapshot-20261215/grad_nav_95218ab.tar.gz
+8b7c626a2d02b2eb7f11bcf9f91642f2d8dec9ae32287d83bea9903081e2ae76  upstream-snapshot-20261215/SousVide_a2400aa_FiGS_11ad36c_hloc_e334220.tar.gz
 ```
 
 **關於資料集**：這個方法用強化學習訓練。模型在模擬器裡自己試飛，靠獎勵分數學會飛，不需要人飛的示範資料。訓練時用到的資料只有兩樣：3DGS 場景（上表），以及從場景匯出的稠密點雲（`scenes/*/` 裡的 `*_dense.ply`，用 `tools/prepare_pointcloud.py` 整理成障礙物點雲）。手機的原始影片沒有公開。
@@ -86,6 +89,11 @@ git clone --recursive https://github.com/StanfordMSL/SousVide.git repos/SousVide
 git -C repos/SousVide checkout a2400aa
 git -C repos/SousVide submodule update --init --recursive
 git -C repos/SousVide/FiGS/Hierarchical-Localization apply ../../../../configs/sousvide/hierarchical_localization.patch
+
+# 確認三份 patch 都真的套上了：三行都要印出結果，沒有印出就表示那一份沒套上
+grep -n "DroneVLAOrbitEnv" repos/grad_nav/envs/__init__.py
+grep -n "def restart_envs" repos/grad_nav/algorithms/gradnav_vla_moe.py
+grep -n "PATCH(drone-3dgs-nav)" repos/SousVide/FiGS/Hierarchical-Localization/hloc/reconstruction.py
 ```
 
 哪些事需要原作者的程式：
@@ -99,6 +107,21 @@ git -C repos/SousVide/FiGS/Hierarchical-Localization apply ../../../../configs/s
 | 用新的影片建場景 | 不用 | 要 |
 
 在無人機上飛不需要原作者的程式，因為推論用到的模型程式已經複製一份在 `orbit_policy/gradnav_models/` 和 `deploy/orbit_policy/gradnav_models/`。
+
+**萬一原作者的 repo 無法下載**：改用 Release [`upstream-snapshot-20261215`](https://github.com/JeremyHo1123/drone-3dgs-nav/releases/tag/upstream-snapshot-20261215) 的快照。
+
+```bash
+cd ~/drone/repos
+tar -xzf grad_nav_95218ab.tar.gz
+tar -xzf SousVide_a2400aa_FiGS_11ad36c_hloc_e334220.tar.gz
+# 一定要先 git init：~/drone 本身是 git repo，不先 init 的話，git apply 會顯示成功但什麼都沒改
+git -C grad_nav init -q
+git -C SousVide/FiGS/Hierarchical-Localization init -q
+cd ~/drone
+# 接著執行上面的三行 git apply（跳過 git clone、checkout、submodule 那幾行），再用三行 grep 確認
+```
+
+快照沒有放 Hierarchical-Localization 的 `third_party/`。用新的影片建場景時，要另外下載其中的 SuperGluePretrainedNetwork，指令寫在那個 Release 的說明裡。
 
 注意事項：
 
